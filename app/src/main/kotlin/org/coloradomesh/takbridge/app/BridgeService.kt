@@ -534,7 +534,7 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
             }
             if (beaconOff) {
                 for (ended in mesh.endBeacon(sender, where, message, now.epochSecond, sentAt)) sendMecpMarker(active, ended.uid, now)
-                cancelAlertsFrom(active, mesh.mecpSenderIds(sender), now)
+                cancelAlertsFrom(active, mesh.mecpSenderIds(sender), sentAt, now)
             } else {
                 mesh.forgetLatestMecp(sender)?.let { place ->
                     cancelAlert(active, alertUid(place), now)
@@ -585,12 +585,16 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
     }
 
     /**
-     * "I am OK": cancel every alert raised for the sender identities [senderIds] (from
-     * MeshPicture.mecpSenderIds), whatever marker it came from. Matched by identity, not display
-     * name, so another contact with the same name keeps their alert.
+     * "I am OK", sent at [sentAt] by the sender's clock: cancel every alert raised for the sender
+     * identities [senderIds] (from MeshPicture.mecpSenderIds), whatever marker it came from, unless
+     * the MAYDAY it was raised for was sent after this cancel (MeshPicture.mecpCancelReaches), as
+     * endBeacon keeps such a beacon. Matched by identity, not display name, so another contact
+     * with the same name keeps their alert.
      */
-    private fun cancelAlertsFrom(active: TakServer, senderIds: Set<String>, now: Instant) {
-        for ((uid, place) in alerts.entries.toList()) if (place.senderId in senderIds) cancelAlert(active, uid, now)
+    private fun cancelAlertsFrom(active: TakServer, senderIds: Set<String>, sentAt: Long, now: Instant) {
+        for ((uid, place) in alerts.entries.toList()) {
+            if (place.senderId in senderIds && mesh.mecpCancelReaches(place, sentAt, now.epochSecond)) cancelAlert(active, uid, now)
+        }
     }
 
     override fun onDirectResult(id: Long, publicKeyHex: String, text: String, outcome: DirectOutcome) {
