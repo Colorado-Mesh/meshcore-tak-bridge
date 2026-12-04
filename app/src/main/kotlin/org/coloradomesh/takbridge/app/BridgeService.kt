@@ -473,7 +473,10 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
                     return
                 }
                 server?.send(CotEvents.geoChat(line, Instant.now()))
-                mecp?.let { onMecp(it.sender ?: "an unnamed sender", "on ${line.senderCallsign}", it.message, verified = false) }
+                mecp?.let {
+                    val sender = MeshPicture.MecpSender(it.sender ?: "an unnamed sender")
+                    onMecp(sender, "on ${line.senderCallsign}", it.message, verified = false, sentAt = message.timestamp)
+                }
             }
             is DirectMessage -> {
                 val active = server ?: return
@@ -486,8 +489,10 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
                 val shown = if (mecp == null) message else message.copy(text = mecpText(mecp))
                 active.send(CotEvents.geoChat(mesh.directLine(shown, atak), Instant.now()))
                 if (mecp != null) {
-                    val sender = contact?.let { mesh.displayName(it) } ?: message.senderPrefixHex.take(8)
-                    onMecp(sender, "in a direct message", mecp.message, verified = contact != null)
+                    // A direct message shows the sender's key, which tells them apart from others of that name.
+                    val name = contact?.let { mesh.displayName(it) } ?: message.senderPrefixHex.take(8)
+                    val sender = MeshPicture.MecpSender(name, contact?.publicKeyHex)
+                    onMecp(sender, "in a direct message", mecp.message, verified = contact != null, sentAt = message.timestamp)
                 }
             }
         }
@@ -508,9 +513,14 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
      * written in front of it, which anyone on the channel can write. So a cancel ("I am OK",
      * B03, or "sent in error", D04) is acted on only when verified; on a channel it is noted on
      * the marker it would have cancelled, which stays as it was.
+     *
+     * [sender] carries the sender's key when a direct message shows it, so two contacts with
+     * one name never cancel each other's markers or alerts (meshcore-kotlin #13). [sentAt] is
+     * when they sent it, by their clock, so a delayed beacon can't undo a cancel (#14).
      */
-    private fun onMecp(sender: String, where: String, message: Mecp.Message, verified: Boolean) {
-        BridgeStatus.log("MECP from $sender $where: ${Mecp.describe(message)}")
+    private fun onMecp(sender: MeshPicture.MecpSender, where: String, message: Mecp.Message, verified: Boolean, sentAt: Long) {
+        val name = sender.name
+        BridgeStatus.log("MECP from $name $where: ${Mecp.describe(message)}")
         val active = server ?: return
         val now = Instant.now()
         val beaconOff = "B03" in message.codes
@@ -519,12 +529,12 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
                 val at = LocalTime.now(java.time.ZoneOffset.UTC).format(CLOCK)
                 val note = "$at UTC: \"${Mecp.describe(message)}\" sent $where under this name, which a channel does not verify; not acted on"
                 mesh.noteOnMecp(sender, note, beaconFirst = beaconOff)?.let { sendMecpMarker(active, it.uid, now) }
-                BridgeStatus.log("MECP: a cancel from \"$sender\" $where is not acted on, since a channel cannot show who sent it")
+                BridgeStatus.log("MECP: a cancel from \"$name\" $where is not acted on, since a channel cannot show who sent it")
                 return
             }
             if (beaconOff) {
-                mesh.endBeacon(sender, where, message, now.epochSecond)?.let { sendMecpMarker(active, it.uid, now) }
-                cancelAlertsFrom(active, sender, now)
+                for (ended in mesh.endBeacon(sender, where, message, now.epochSecond, sentAt)) sendMecpMarker(active, ended.uid, now)
+                cancelAlertsFrom(active, mesh.mecpSenderIds(sender), sentAt, now)
             } else {
                 mesh.forgetLatestMecp(sender)?.let { place ->
                     cancelAlert(active, alertUid(place), now)
@@ -533,7 +543,11 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
             }
             return
         }
-        val place = mesh.putMecp(sender, where, message, now.epochSecond) ?: return
+        if (mesh.isLateBeacon(sender, message, sentAt, now.epochSecond)) {
+            BridgeStatus.log("MECP: a beacon from \"$name\" $where was sent before their cancel or their latest beacon; ignored")
+            return
+        }
+        val place = mesh.putMecp(sender, where, message, now.epochSecond, sentAt) ?: return
         sendMecpMarker(active, place.uid, now)
         if (message.severity == 0 && !message.isDrill && prefs().getBoolean(PREF_MECP_ALARM, false)) raiseAlert(active, place, now)
     }
@@ -552,7 +566,9 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
     private fun raiseAlert(active: TakServer, place: MeshPicture.MecpPlace, now: Instant) {
         val uid = alertUid(place)
         if (alerts.containsKey(uid)) return
-        val about = mesh.companionNamed(place.sender)?.let { mesh.markerUid(it) } ?: place.uid
+        // The sender's node by key when known; by name otherwise.
+        val node = place.senderKey?.let { mesh.contactByKey(it) } ?: mesh.companionNamed(place.sender)
+        val about = node?.let { mesh.markerUid(it) } ?: place.uid
         if (active.send(CotEvents.emergencyAlert(uid, about, place.sender, place.latitude, place.longitude, now, ALERT_STALE))) {
             alerts[uid] = place
             BridgeStatus.log("MECP: sounded ATAK's emergency alarm for the MAYDAY from ${place.sender}")
@@ -568,9 +584,17 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
         }
     }
 
-    /** "I am OK" from [sender]: cancel every alert raised for them, whatever marker it came from. */
-    private fun cancelAlertsFrom(active: TakServer, sender: String, now: Instant) {
-        for ((uid, place) in alerts.entries.toList()) if (place.sender == sender) cancelAlert(active, uid, now)
+    /**
+     * "I am OK", sent at [sentAt] by the sender's clock: cancel every alert raised for the sender
+     * identities [senderIds] (from MeshPicture.mecpSenderIds), whatever marker it came from, unless
+     * the MAYDAY it was raised for was sent after this cancel (MeshPicture.mecpCancelReaches), as
+     * endBeacon keeps such a beacon. Matched by identity, not display name, so another contact
+     * with the same name keeps their alert.
+     */
+    private fun cancelAlertsFrom(active: TakServer, senderIds: Set<String>, sentAt: Long, now: Instant) {
+        for ((uid, place) in alerts.entries.toList()) {
+            if (place.senderId in senderIds && mesh.mecpCancelReaches(place, sentAt, now.epochSecond)) cancelAlert(active, uid, now)
+        }
     }
 
     override fun onDirectResult(id: Long, publicKeyHex: String, text: String, outcome: DirectOutcome) {
