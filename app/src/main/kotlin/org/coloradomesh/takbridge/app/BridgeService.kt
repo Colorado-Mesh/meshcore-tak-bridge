@@ -516,7 +516,8 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
      *
      * [sender] carries the sender's key when a direct message shows it, so two contacts with
      * one name never cancel each other's markers or alerts (meshcore-kotlin #13). [sentAt] is
-     * when they sent it, by their clock, so a delayed beacon can't undo a cancel (#14).
+     * when they sent it, by their clock, so a delayed beacon can't undo a cancel (#14), and a
+     * delayed cancel can't clear a newer emergency.
      */
     private fun onMecp(sender: MeshPicture.MecpSender, where: String, message: Mecp.Message, verified: Boolean, sentAt: Long) {
         val name = sender.name
@@ -536,7 +537,8 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
                 for (ended in mesh.endBeacon(sender, where, message, now.epochSecond, sentAt)) sendMecpMarker(active, ended.uid, now)
                 cancelAlertsFrom(active, mesh.mecpSenderIds(sender), sentAt, now)
             } else {
-                mesh.forgetLatestMecp(sender)?.let { place ->
+                // It retracts their latest message sent before it, so one heard late can't clear a newer MAYDAY.
+                mesh.forgetLatestMecp(sender, message, now.epochSecond, sentAt)?.let { place ->
                     cancelAlert(active, alertUid(place), now)
                     sendMeshMarkers(active)
                 }
