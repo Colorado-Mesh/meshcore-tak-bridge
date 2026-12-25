@@ -539,7 +539,7 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
             } else {
                 // It retracts their latest message sent before it, so one heard late can't clear a newer MAYDAY.
                 mesh.forgetLatestMecp(sender, message, now.epochSecond, sentAt)?.let { place ->
-                    cancelAlert(active, alertUid(place), now)
+                    cancelAlert(active, alertUid(place), now, owed = true)
                     sendMeshMarkers(active)
                 }
             }
@@ -564,10 +564,23 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
 
     private fun alertUid(place: MeshPicture.MecpPlace) = "MECP-ALERT-${place.uid.removePrefix("MECP-")}"
 
-    /** Raise ATAK's alert once per MAYDAY; it counts as raised only once ATAK has been sent it. */
+    /**
+     * Alerts a D04 retracted the MAYDAY of whose cancel ATAK hasn't had yet (it wasn't connected):
+     * sent again when ATAK next gets the picture, as a repeated D04 does nothing.
+     */
+    private val owedCancels: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Raise ATAK's alert once per MAYDAY; it counts as raised only once ATAK has been sent it. A
+     * beacon that repeats keeps one alert, whose place follows the copy sent later ([newest]), so
+     * a later cancel is checked against the newest beacon, as endBeacon checks its marker.
+     */
     private fun raiseAlert(active: TakServer, place: MeshPicture.MecpPlace, now: Instant) {
         val uid = alertUid(place)
-        if (alerts.containsKey(uid)) return
+        alerts[uid]?.let { stored ->
+            alerts[uid] = newest(stored, place, now.epochSecond)
+            return
+        }
         // The sender's node by key when known; by name otherwise.
         val node = place.senderKey?.let { mesh.contactByKey(it) } ?: mesh.companionNamed(place.sender)
         val about = node?.let { mesh.markerUid(it) } ?: place.uid
@@ -577,11 +590,29 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
         }
     }
 
-    /** Cancel one alert; it stays on the list, so a later cancel can try again, unless ATAK was sent the cancel. */
-    private fun cancelAlert(active: TakServer, uid: String, now: Instant) {
+    /**
+     * Of two copies of one MAYDAY, the one sent later by the sender's clock: [copy] when a cancel
+     * sent at its time would reach [stored] (so it was sent at or after it). When the times can't
+     * be compared (one far ahead of this clock and the other not, more than ten minutes apart),
+     * the one far ahead, which fewer cancels can reach, so a cancel can't end the newer by mistake.
+     */
+    private fun newest(stored: MeshPicture.MecpPlace, copy: MeshPicture.MecpPlace, nowSeconds: Long): MeshPicture.MecpPlace = when {
+        mesh.mecpCancelReaches(stored, copy.sentAt, nowSeconds) -> copy
+        copy.ahead && !stored.ahead -> copy
+        else -> stored
+    }
+
+    /**
+     * Cancel one alert; it stays on the list, so a later cancel can try again, unless ATAK was
+     * sent the cancel. An [owed] cancel (its MAYDAY retracted by a D04) is also sent again when
+     * ATAK next gets the picture.
+     */
+    private fun cancelAlert(active: TakServer, uid: String, now: Instant, owed: Boolean = false) {
         val place = alerts[uid] ?: return
+        if (owed) owedCancels.add(uid)
         if (active.send(CotEvents.emergencyCancel(uid, place.sender, place.latitude, place.longitude, now))) {
             alerts.remove(uid)
+            owedCancels.remove(uid)
             BridgeStatus.log("MECP: cancelled ATAK's emergency alert for ${place.sender}")
         }
     }
@@ -651,6 +682,10 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
         val active = server ?: return
         if (!active.hasClient) return
         sendMeshMarkers(active)
+        val now = Instant.now()
+        for (uid in owedCancels.toList()) {
+            if (alerts.containsKey(uid)) cancelAlert(active, uid, now) else owedCancels.remove(uid)
+        }
         val atak = identity ?: return
         val held = synchronized(backlog) { ArrayList(backlog).also { backlog.clear() } }
         for (message in held) deliver(message, atak)
