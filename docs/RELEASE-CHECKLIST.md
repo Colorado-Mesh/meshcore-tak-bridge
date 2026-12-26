@@ -74,7 +74,7 @@ Send each of these from the second radio, on a test channel or as a direct messa
 - [ ] `MECP/2/R02 R03 14:30` shows "Help coming · ETA [time] · “14:30”", with no ETA figure, not "ETA 14 min" (MECP 1.5.0: a clock time is not an ETA).
 - [ ] `MECP/2/W07 #Base_Camp` shows "Tornado · incident #base-camp" (MECP 1.5.0: a new code, and tags in lowercase).
 - [ ] `MECP/0/D01  M01 39.99,-105.13`, with **two spaces** after `D01`, starts `DRILL` and puts a **grey** marker at that position (MECP 1.6.0: any run of spaces separates the codes). Before 1.6.0 it was not MECP at all.
-- [ ] `MECP/0/D01 M01 B01  39.99,-105.13`, with two spaces before the position, lists the beacon ("Automated distress beacon active, sender may be unresponsive"), so B01 is read as a code, not left as text.
+- [ ] `MECP/0/D01 M01 B01  39.99,-105.13`, with two spaces before the position, lists the beacon ("Automated distress beacon active, sender may be unresponsive") with a grey marker. Then send `MECP/0/D01 M01 B01  39.98,-105.12`: the same marker **moves** there, and no second marker appears. Only a B01 read as a code gives one moving marker per sender; a B01 left in the free text would still be named, but each message would get its own marker.
 - [ ] `MECP/3/L06 @1430,4pax` shows "Running late · 4 people · 14:30 sender's time" (MECP 1.6.0: the time's `0` does not make `0,4` a decimal).
 - [ ] `MECP/1/C09 #hut-3` shows "Send police · incident #hut-3", and `MECP/1/R08 C08 #hut-3` "Police coming · Rendezvous at · incident #hut-3" (MECP 1.6.0: new codes).
 - [ ] `MECP/3/L15` (no position) appears in chat only, with no marker.
