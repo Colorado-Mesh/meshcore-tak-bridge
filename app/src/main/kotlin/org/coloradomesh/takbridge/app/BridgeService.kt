@@ -516,9 +516,18 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
      *
      * [sender] carries the sender's key when a direct message shows it, so two contacts with
      * one name never cancel each other's markers or alerts (meshcore-kotlin #13). [sentAt] is
-     * when they sent it, by their clock, so a delayed beacon can't undo a cancel (#14).
+     * when they sent it, by their clock, so a delayed beacon can't undo a cancel (#14), and a
+     * delayed cancel can't clear a newer emergency.
+     *
+     * MECP messages come on the radio's thread and held ones on ATAK's, so each is handled whole
+     * under the [alerts] lock: a D04 can't retract a MAYDAY's marker between its being stored and
+     * its alarm being raised, which would leave an alarm no cancel then reaches.
      */
     private fun onMecp(sender: MeshPicture.MecpSender, where: String, message: Mecp.Message, verified: Boolean, sentAt: Long) {
+        synchronized(alerts) { handleMecp(sender, where, message, verified, sentAt) }
+    }
+
+    private fun handleMecp(sender: MeshPicture.MecpSender, where: String, message: Mecp.Message, verified: Boolean, sentAt: Long) {
         val name = sender.name
         BridgeStatus.log("MECP from $name $where: ${Mecp.describe(message)}")
         val active = server ?: return
@@ -536,8 +545,9 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
                 for (ended in mesh.endBeacon(sender, where, message, now.epochSecond, sentAt)) sendMecpMarker(active, ended.uid, now)
                 cancelAlertsFrom(active, mesh.mecpSenderIds(sender), sentAt, now)
             } else {
-                mesh.forgetLatestMecp(sender)?.let { place ->
-                    cancelAlert(active, alertUid(place), now)
+                // It retracts their latest message sent before it, so one heard late can't clear a newer MAYDAY.
+                mesh.forgetLatestMecp(sender, message, now.epochSecond, sentAt)?.let { place ->
+                    retractAlert(active, alertUid(place), sentAt, now.epochSecond, now)
                     sendMeshMarkers(active)
                 }
             }
@@ -557,30 +567,97 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
         if (active.send(CotEvents.marker(marker, now))) onMap.add(uid)
     }
 
-    /** ATAK alerts raised for MECP messages, by the alert's uid, so each sounds once and can be cancelled. */
-    private val alerts = ConcurrentHashMap<String, MeshPicture.MecpPlace>()
+    /**
+     * ATAK alerts raised for MECP messages, by the alert's uid, so each sounds once and can be
+     * cancelled. MECP messages arrive on the radio's thread and held ones on ATAK's, so every
+     * change to [alerts] and [owedCancels], and each MECP message as a whole ([onMecp]), is
+     * handled while holding [alerts].
+     */
+    private val alerts = HashMap<String, MeshPicture.MecpPlace>()
 
     private fun alertUid(place: MeshPicture.MecpPlace) = "MECP-ALERT-${place.uid.removePrefix("MECP-")}"
 
-    /** Raise ATAK's alert once per MAYDAY; it counts as raised only once ATAK has been sent it. */
+    /** A D04's cancel of an alert that ATAK hasn't had yet: the D04's time and when it was heard. */
+    private class OwedCancel(val sentAt: Long, val heardAt: Long)
+
+    /**
+     * D04 cancels ATAK hasn't had yet (it wasn't connected), by alert uid: tried again when ATAK
+     * next gets the picture, as a repeated D04 does nothing. Each is checked again then against
+     * the alert as it is, so one owed for an older copy can't cancel a newer MAYDAY.
+     */
+    private val owedCancels = HashMap<String, OwedCancel>()
+
+    /**
+     * Raise ATAK's alert once per MAYDAY; it counts as raised only once ATAK has been sent it. A
+     * beacon that repeats keeps one alert, whose place follows the copy sent later ([newest]), so
+     * a later cancel is checked against the newest beacon, as endBeacon checks its marker.
+     */
     private fun raiseAlert(active: TakServer, place: MeshPicture.MecpPlace, now: Instant) {
-        val uid = alertUid(place)
-        if (alerts.containsKey(uid)) return
-        // The sender's node by key when known; by name otherwise.
-        val node = place.senderKey?.let { mesh.contactByKey(it) } ?: mesh.companionNamed(place.sender)
-        val about = node?.let { mesh.markerUid(it) } ?: place.uid
-        if (active.send(CotEvents.emergencyAlert(uid, about, place.sender, place.latitude, place.longitude, now, ALERT_STALE))) {
-            alerts[uid] = place
-            BridgeStatus.log("MECP: sounded ATAK's emergency alarm for the MAYDAY from ${place.sender}")
+        synchronized(alerts) {
+            val uid = alertUid(place)
+            val stored = alerts[uid]
+            if (stored != null) {
+                alerts[uid] = newest(stored, place, now.epochSecond)
+                return
+            }
+            // The sender's node by key when known; by name otherwise.
+            val node = place.senderKey?.let { mesh.contactByKey(it) } ?: mesh.companionNamed(place.sender)
+            val about = node?.let { mesh.markerUid(it) } ?: place.uid
+            if (active.send(CotEvents.emergencyAlert(uid, about, place.sender, place.latitude, place.longitude, now, ALERT_STALE))) {
+                alerts[uid] = place
+                BridgeStatus.log("MECP: sounded ATAK's emergency alarm for the MAYDAY from ${place.sender}")
+            }
         }
+    }
+
+    /**
+     * Of two copies of one MAYDAY, the one sent later by the sender's clock: [copy] when a cancel
+     * sent at its time would reach [stored] (so it was sent at or after it). When the times can't
+     * be compared (one far ahead of this clock and the other not, more than ten minutes apart),
+     * the one far ahead, which fewer cancels can reach, so a cancel can't end the newer by mistake.
+     * The cost: after a sender puts a fast clock right, their "I am OK" may not reach the alert,
+     * which then stays until it expires. A false alarm that lasts is the safer error.
+     */
+    private fun newest(stored: MeshPicture.MecpPlace, copy: MeshPicture.MecpPlace, nowSeconds: Long): MeshPicture.MecpPlace = when {
+        mesh.mecpCancelReaches(stored, copy.sentAt, nowSeconds) -> copy
+        copy.ahead && !stored.ahead -> copy
+        else -> stored
     }
 
     /** Cancel one alert; it stays on the list, so a later cancel can try again, unless ATAK was sent the cancel. */
     private fun cancelAlert(active: TakServer, uid: String, now: Instant) {
-        val place = alerts[uid] ?: return
-        if (active.send(CotEvents.emergencyCancel(uid, place.sender, place.latitude, place.longitude, now))) {
-            alerts.remove(uid)
-            BridgeStatus.log("MECP: cancelled ATAK's emergency alert for ${place.sender}")
+        synchronized(alerts) {
+            val place = alerts[uid] ?: return
+            if (active.send(CotEvents.emergencyCancel(uid, place.sender, place.latitude, place.longitude, now))) {
+                alerts.remove(uid)
+                owedCancels.remove(uid)
+                BridgeStatus.log("MECP: cancelled ATAK's emergency alert for ${place.sender}")
+            }
+        }
+    }
+
+    /**
+     * A D04 sent at [sentAt], heard at [heardAt], took down the marker of the alert [uid]. The
+     * alert may follow a newer copy than the marker did, so it is cancelled only if the D04
+     * reaches the alert's own time too (MeshPicture.mecpCancelReaches, as heard). If ATAK isn't
+     * sent the cancel, it is owed, and tried again, with the same check, when ATAK next connects.
+     */
+    private fun retractAlert(active: TakServer, uid: String, sentAt: Long, heardAt: Long, now: Instant) {
+        synchronized(alerts) {
+            val stored = alerts[uid]
+            if (stored == null || !mesh.mecpCancelReaches(stored, sentAt, heardAt)) {
+                owedCancels.remove(uid)
+                return
+            }
+            owedCancels[uid] = OwedCancel(sentAt, heardAt)
+            cancelAlert(active, uid, now)
+        }
+    }
+
+    /** Try again the D04 cancels ATAK hasn't had ([owedCancels]). */
+    private fun sendOwedCancels(active: TakServer, now: Instant) {
+        synchronized(alerts) {
+            for ((uid, owed) in owedCancels.entries.toList()) retractAlert(active, uid, owed.sentAt, owed.heardAt, now)
         }
     }
 
@@ -592,8 +669,10 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
      * with the same name keeps their alert.
      */
     private fun cancelAlertsFrom(active: TakServer, senderIds: Set<String>, sentAt: Long, now: Instant) {
-        for ((uid, place) in alerts.entries.toList()) {
-            if (place.senderId in senderIds && mesh.mecpCancelReaches(place, sentAt, now.epochSecond)) cancelAlert(active, uid, now)
+        synchronized(alerts) {
+            for ((uid, place) in alerts.entries.toList()) {
+                if (place.senderId in senderIds && mesh.mecpCancelReaches(place, sentAt, now.epochSecond)) cancelAlert(active, uid, now)
+            }
         }
     }
 
@@ -649,6 +728,7 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
         val active = server ?: return
         if (!active.hasClient) return
         sendMeshMarkers(active)
+        sendOwedCancels(active, Instant.now())
         val atak = identity ?: return
         val held = synchronized(backlog) { ArrayList(backlog).also { backlog.clear() } }
         for (message in held) deliver(message, atak)
