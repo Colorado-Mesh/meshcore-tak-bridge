@@ -518,8 +518,16 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
      * one name never cancel each other's markers or alerts (meshcore-kotlin #13). [sentAt] is
      * when they sent it, by their clock, so a delayed beacon can't undo a cancel (#14), and a
      * delayed cancel can't clear a newer emergency.
+     *
+     * MECP messages come on the radio's thread and held ones on ATAK's, so each is handled whole
+     * under the [alerts] lock: a D04 can't retract a MAYDAY's marker between its being stored and
+     * its alarm being raised, which would leave an alarm no cancel then reaches.
      */
     private fun onMecp(sender: MeshPicture.MecpSender, where: String, message: Mecp.Message, verified: Boolean, sentAt: Long) {
+        synchronized(alerts) { handleMecp(sender, where, message, verified, sentAt) }
+    }
+
+    private fun handleMecp(sender: MeshPicture.MecpSender, where: String, message: Mecp.Message, verified: Boolean, sentAt: Long) {
         val name = sender.name
         BridgeStatus.log("MECP from $name $where: ${Mecp.describe(message)}")
         val active = server ?: return
@@ -562,7 +570,8 @@ class BridgeService : Service(), TakServerListener, CompanionClient.Listener {
     /**
      * ATAK alerts raised for MECP messages, by the alert's uid, so each sounds once and can be
      * cancelled. MECP messages arrive on the radio's thread and held ones on ATAK's, so every
-     * change to [alerts] and [owedCancels] is made while holding [alerts].
+     * change to [alerts] and [owedCancels], and each MECP message as a whole ([onMecp]), is
+     * handled while holding [alerts].
      */
     private val alerts = HashMap<String, MeshPicture.MecpPlace>()
 
